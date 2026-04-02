@@ -1,0 +1,159 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Claude Web Terminal</title>
+  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@xterm/xterm@5.5.0/css/xterm.min.css">
+  <style>
+    * { margin: 0; padding: 0; box-sizing: border-box; }
+    body { background: #0d1117; color: #c9d1d9; font-family: 'Cascadia Code','Fira Code','Consolas',monospace; height: 100vh; display: flex; flex-direction: column; }
+    #topbar { display: flex; align-items: center; justify-content: space-between; padding: 8px 16px; background: #161b22; border-bottom: 1px solid #30363d; font-size: 13px; }
+    #topbar .title { display: flex; align-items: center; gap: 8px; }
+    #topbar .title span { color: #58a6ff; font-weight: 600; }
+    .dot { width: 8px; height: 8px; border-radius: 50%; background: #f85149; }
+    .dot.connected { background: #3fb950; }
+    #terminal-container { flex: 1; padding: 4px; }
+    #login-screen { display: flex; flex-direction: column; align-items: center; justify-content: center; height: 100vh; gap: 16px; }
+    #login-screen h1 { color: #58a6ff; font-size: 24px; }
+    #login-screen input { background: #161b22; border: 1px solid #30363d; color: #c9d1d9; padding: 10px 16px; border-radius: 6px; font-size: 16px; width: 320px; font-family: inherit; }
+    #login-screen input:focus { outline: none; border-color: #58a6ff; }
+    #login-screen button { background: #238636; color: white; border: none; padding: 10px 24px; border-radius: 6px; font-size: 14px; cursor: pointer; }
+    #login-screen button:hover { background: #2ea043; }
+    .error { color: #f85149; font-size: 13px; display: none; }
+    .hint { color: #8b949e; font-size: 12px; max-width: 320px; text-align: center; }
+    #elapsed { color: #3fb950; font-size: 12px; font-family: monospace; }
+    #auth-error { color: #f85149; font-size: 13px; display: none; margin-top: 4px; }
+  </style>
+</head>
+<body>
+  <div id="login-screen">
+    <h1>Claude Web Terminal</h1>
+    <p class="hint">Connect to your local PC terminal running Claude Code</p>
+    <input id="server-input" type="text" placeholder="Server URL (e.g. https://abc-xyz.trycloudflare.com)" />
+    <input id="token-input" type="password" placeholder="Auth token" />
+    <button onclick="connect()">Connect</button>
+    <div class="error" id="error-msg"></div>
+  </div>
+  <div id="topbar" style="display:none">
+    <div class="title"><span>Claude Web Terminal</span><span style="color:#8b949e" id="server-label"></span></div>
+    <div style="display:flex;align-items:center;gap:6px">
+      <span id="elapsed"></span>
+      <div class="dot" id="status-dot"></div>
+      <span id="status-text">Disconnected</span>
+      <button onclick="disconnect()" style="background:#f85149;color:white;border:none;padding:3px 10px;border-radius:4px;cursor:pointer;font-size:12px;margin-left:12px">Disconnect</button>
+    </div>
+  </div>
+  <div id="terminal-container" style="display:none"></div>
+  <script src="https://cdn.jsdelivr.net/npm/@xterm/xterm@5.5.0/lib/xterm.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/@xterm/addon-fit@0.10.0/lib/addon-fit.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/@xterm/addon-web-links@0.11.0/lib/addon-web-links.min.js"></script>
+  <script>
+    let ws, term, fitAddon;
+
+    const savedServer = localStorage.getItem('cwt_server') || '';
+    const savedToken = localStorage.getItem('cwt_token') || '';
+    document.getElementById('server-input').value = savedServer;
+    document.getElementById('token-input').value = savedToken;
+
+    function setStatus(on, text) {
+      document.getElementById('status-dot').className = on ? 'dot connected' : 'dot';
+      document.getElementById('status-text').textContent = text || (on ? 'Connected' : 'Disconnected');
+    }
+
+    function showError(msg) {
+      const el = document.getElementById('error-msg');
+      el.textContent = msg;
+      el.style.display = msg ? 'block' : 'none';
+    }
+
+    function disconnect() {
+      if (ws) ws.close();
+      if (term) { term.dispose(); term = null; }
+      document.getElementById('login-screen').style.display = 'flex';
+      document.getElementById('topbar').style.display = 'none';
+      document.getElementById('terminal-container').style.display = 'none';
+      document.getElementById('terminal-container').innerHTML = '';
+    }
+
+    function connect() {
+      const serverUrl = document.getElementById('server-input').value.trim();
+      const token = document.getElementById('token-input').value.trim();
+      if (!serverUrl || !token) { showError('Both fields required'); return; }
+
+      localStorage.setItem('cwt_server', serverUrl);
+      localStorage.setItem('cwt_token', token);
+
+      let wsUrl = serverUrl.replace(/\/+$/, '');
+      if (wsUrl.startsWith('https://')) wsUrl = 'wss://' + wsUrl.slice(8);
+      else if (wsUrl.startsWith('http://')) wsUrl = 'ws://' + wsUrl.slice(7);
+      else if (!wsUrl.startsWith('ws')) wsUrl = 'wss://' + wsUrl;
+      wsUrl += '?token=' + encodeURIComponent(token);
+
+      showError('');
+      document.getElementById('login-screen').style.display = 'none';
+      document.getElementById('topbar').style.display = 'flex';
+      document.getElementById('terminal-container').style.display = 'block';
+      document.getElementById('server-label').textContent = serverUrl;
+
+      term = new Terminal({
+        theme: {
+          background: '#0d1117', foreground: '#c9d1d9', cursor: '#58a6ff', cursorAccent: '#0d1117',
+          selectionBackground: '#264f78', black: '#484f58', red: '#ff7b72', green: '#3fb950',
+          yellow: '#d29922', blue: '#58a6ff', magenta: '#bc8cff', cyan: '#39d353', white: '#b1bac4',
+          brightBlack: '#6e7681', brightRed: '#ffa198', brightGreen: '#56d364', brightYellow: '#e3b341',
+          brightBlue: '#79c0ff', brightMagenta: '#d2a8ff', brightCyan: '#56d364', brightWhite: '#f0f6fc'
+        },
+        fontFamily: "'Cascadia Code','Fira Code',Consolas,monospace",
+        fontSize: 14,
+        cursorBlink: true,
+        cursorStyle: 'block',
+        scrollback: 10000,
+        allowProposedApi: true
+      });
+
+      fitAddon = new FitAddon.FitAddon();
+      term.loadAddon(fitAddon);
+      term.loadAddon(new WebLinksAddon.WebLinksAddon());
+      term.open(document.getElementById('terminal-container'));
+      fitAddon.fit();
+
+      window.addEventListener('resize', () => {
+        if (fitAddon) fitAddon.fit();
+        if (ws && ws.readyState === WebSocket.OPEN) {
+          ws.send(JSON.stringify({ type: 'resize', cols: term.cols, rows: term.rows }));
+        }
+      });
+
+      setStatus(false, 'Connecting...');
+      ws = new WebSocket(wsUrl);
+
+      ws.onopen = () => {
+        setStatus(true);
+        term.focus();
+        ws.send(JSON.stringify({ type: 'resize', cols: term.cols, rows: term.rows }));
+      };
+
+      ws.onmessage = (e) => {
+        try {
+          const msg = JSON.parse(e.data);
+          if (msg.type === 'output') term.write(msg.data);
+          else if (msg.type === 'exit') { term.write('\r\n\x1b[31m[Session ended]\x1b[0m\r\n'); setStatus(false, 'Ended'); }
+          else if (msg.type === 'error') { disconnect(); showError(msg.data); }
+        } catch (err) { term.write(e.data); }
+      };
+
+      ws.onclose = () => {
+        setStatus(false);
+        term.write('\r\n\x1b[33m[Disconnected -- refresh to reconnect]\x1b[0m\r\n');
+      };
+
+      ws.onerror = () => setStatus(false, 'Error');
+
+      term.onData((data) => {
+        if (ws && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: 'input', data }));
+      });
+    }
+  </script>
+</body>
+</html>
